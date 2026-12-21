@@ -30,6 +30,10 @@ public class Glass implements IXposedHookLoadPackage {
                 Card card=(Card)getAdditionalInstanceField(row,KEY);
                 boolean drawn=false;
                 try{
+                    if(locked(row)){
+                        if(lockedCard(row,c))param.setResult(null);
+                        return;
+                    }
                     StatusBarNotification sbn=compact(row);
                     if(sbn==null)return;
                     Notification n=sbn.getNotification();
@@ -60,7 +64,8 @@ public class Glass implements IXposedHookLoadPackage {
                         }else actions=null;
                     }
                     int layer=c.save();
-                    card.paint(row,c,h,d,area);
+                    followSwipe(row,c);
+                    card.paint(row,c,h,d,area,null);
                     c.restoreToCount(layer);
                     if(actions!=null){
                         c.clipRect(0,area,row.getWidth(),h);
@@ -92,14 +97,102 @@ public class Glass implements IXposedHookLoadPackage {
                 ViewGroup row=(ViewGroup)param.thisObject;
                 if(sizingNow || (int)param.getResult()<=0)return;
                 sizingNow=true;
-                try{if(compact(row)!=null && (!expanded(row) || param.method.getName().equals("getCollapsedHeight")))
+                try{
+                    if(locked(row)){
+                        if(lockContent(row)!=null)param.setResult(Math.min((int)param.getResult(),target(row)));
+                        return;
+                    }
+                    if(compact(row)!=null && (!expanded(row) || param.method.getName().equals("getCollapsedHeight")))
                         param.setResult(target(row));}
                 finally{sizingNow=false;}
             }
         };
         for(String method:new String[]{"getIntrinsicHeight","getPinnedHeadsUpHeight","getCollapsedHeight"})
             XposedBridge.hookAllMethods(type,method,sizing);
-        Log.i(TAG,"v7 ready");
+        findAndHookMethod(type,"resetTranslation",new XC_MethodHook(){
+            protected void afterHookedMethod(MethodHookParam param){
+                ((View)param.thisObject).invalidate();
+            }
+        });
+        Log.i(TAG,"v9 ready");
+    }
+
+    // Row translations already affect the canvas. In child-only mode the original
+    // views move underneath our custom drawing, so consume their offset exactly once.
+    static void followSwipe(ViewGroup row,Canvas canvas){
+        if(getBooleanField(row,"mDismissUsingRowTranslationX"))return;
+        float dx=(float)callMethod(row,"getTranslation");
+        if(dx==0 || !Float.isFinite(dx))return;
+        // Draw the native menu behind the sliding surface, where Flyme laid it out.
+        Object plugin=getObjectField(row,"mMenuRow");
+        if(plugin!=null){
+            View menu=(View)callMethod(plugin,"getMenuView");
+            if(menu!=null && menu.getParent()==row && menu.getVisibility()==View.VISIBLE && menu.getAlpha()>0){
+                int save=canvas.save();
+                try{
+                    if(dx<0)canvas.clipRect(Math.max(0,row.getWidth()+dx),0,row.getWidth(),row.getHeight());
+                    else canvas.clipRect(0,0,Math.min(dx,row.getWidth()),row.getHeight());
+                    callMethod(row,"drawChild",canvas,menu,row.getDrawingTime());
+                }finally{canvas.restoreToCount(save);}
+            }
+        }
+        canvas.translate(dx,0);
+    }
+    static boolean locked(View row){
+        return flag(row,"isOnKeyguard") || row.getContext().getSystemService(KeyguardManager.class).isKeyguardLocked();
+    }
+    // Only use the currently displayed Flyme template. Never read notification extras on keyguard.
+    static View lockContent(ViewGroup row){
+        if(row.getResources().getConfiguration().orientation!=Configuration.ORIENTATION_PORTRAIT ||
+           flag(row,"areGutsExposed") || flag(row,"isMediaRow") || flag(row,"isSummaryWithChildren") ||
+           flag(row,"isChildInGroup") || flag(row,"isUserLocked") || flag(row,"isUserExpanded"))return null;
+        View layout=(View)callMethod(row,"getShowingLayout");
+        if(layout==null || layout.getVisibility()!=View.VISIBLE || layout.getAlpha()<.99f ||
+           getBooleanField(layout,"mRemoteInputVisible"))return null;
+        View child=(View)callMethod(layout,"getViewForVisibleType",getIntField(layout,"mVisibleType"));
+        if(child==null || child.getVisibility()!=View.VISIBLE || child.getAlpha()<.99f)return null;
+        View title=child.findViewById(android.R.id.title);
+        View icon=child.findViewById(android.R.id.icon);
+        if(!(title instanceof TextView) || !(icon instanceof ImageView) ||
+           !visible(title,row) || !visible(icon,row) || child.findViewById(android.R.id.progress)!=null &&
+           visible(child.findViewById(android.R.id.progress),row))return null;
+        return child;
+    }
+    static boolean visible(View v,View row){
+        while(v!=row){
+            if(v==null || v.getVisibility()!=View.VISIBLE || v.getAlpha()<.99f || !(v.getParent() instanceof View))return false;
+            v=(View)v.getParent();
+        }
+        return true;
+    }
+    static String displayed(View v,View row){
+        if(!(v instanceof TextView) || !visible(v,row))return "";
+        Layout l=((TextView)v).getLayout();
+        if(l==null || l.getLineCount()==0 || v.getHeight()==0)return "";
+        CharSequence t=l.getText();
+        int end=l.getEllipsisCount(0)>0?l.getEllipsisStart(0):l.getLineVisibleEnd(0);
+        return Card.clean(t.subSequence(0,Math.min(end,t.length())))+(end<t.length()?"\u2026":"");
+    }
+    boolean lockLogged;
+    boolean lockedCard(ViewGroup row,Canvas c){
+        View child=lockContent(row);
+        if(child==null)return false;
+        int h=Math.min(target(row),(int)callMethod(row,"getActualHeight"));
+        float d=row.getResources().getDisplayMetrics().density;
+        if(h<46*d || row.getWidth()<180*d)return false;
+        View icon=child.findViewById(android.R.id.icon);
+        String title=displayed(child.findViewById(android.R.id.title),row);
+        if(title.isEmpty() || icon.getWidth()==0 || icon.getHeight()==0)return false;
+        String body=displayed(child.findViewById(row.getResources().getIdentifier("text","id","android")),row);
+        Card card=(Card)getAdditionalInstanceField(row,KEY+".lock");
+        if(card==null){card=new Card();setAdditionalInstanceField(row,KEY+".lock",card);}
+        if(!title.equals(card.title) || !body.equals(card.body)){
+            card.title=title;card.body=body;card.width=0;
+        }
+        followSwipe(row,c);
+        card.paint(row,c,h,d,h,icon);
+        if(!lockLogged){Log.i(TAG,"keyguard glass drawn");lockLogged=true;}
+        return true;
     }
     static boolean expanded(View row){
         return flag(row,"isUserExpanded") || getBooleanField(row,"mExpandedWhenPinned") || flag(row,"isUserLocked");
@@ -205,11 +298,11 @@ public class Glass implements IXposedHookLoadPackage {
             pic.setBounds(Math.round(x),Math.round(y),Math.round(x+size),Math.round(y+size));pic.draw(c);
             c.restoreToCount(s);
         }
-        void paint(View row,Canvas c,int h,float d,int area){
+        void paint(View row,Canvas c,int h,float d,int area,View lockIcon){
             int w=row.getWidth();
             if(w!=width || area!=height)layout(row,w,area,d);
             float radius=Math.min(20*d,h*.41f);
-            boolean floating=flag(row,"isPinned") && flag(row,"isHeadsUp");
+            boolean floating=lockIcon==null && flag(row,"isPinned") && flag(row,"isHeadsUp");
             if(!floating)release();
             if(floating && !attempted && c.isHardwareAccelerated()){
                 attempted=true;
@@ -231,7 +324,13 @@ public class Glass implements IXposedHookLoadPackage {
             rect.inset(.5f*d,.5f*d);c.drawRoundRect(rect,radius,radius,p);
             h=area;
             float size=Math.min(37*d,h-10*d),x=13*d,y=(h-size)/2;
-            picture(c,icon,x,y,size,avatar?size/2:size*.245f);
+            if(lockIcon!=null){
+                int save=c.save();
+                c.translate(x,y);
+                c.scale(size/lockIcon.getWidth(),size/lockIcon.getHeight());
+                lockIcon.draw(c);
+                c.restoreToCount(save);
+            }else picture(c,icon,x,y,size,avatar?size/2:size*.245f);
             if(badge!=null)picture(c,badge,x+size-13*d,y+size-13*d,17*d,5*d);
             float font=row.getResources().getDisplayMetrics().scaledDensity;
             float top=(h-20*font-(body.isEmpty()?0:lines.getHeight()+2*d))/2;

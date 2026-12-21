@@ -1,8 +1,8 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="xyz.her3.flymeliquid" android:versionCode="7" android:versionName="0.7">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="xyz.her3.flymeliquid" android:versionCode="9" android:versionName="0.9">
 <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34"/>
 <application android:label="Flyme 通知玻璃" android:allowBackup="false">
 <meta-data android:name="xposedmodule" android:value="true"/>
-<meta-data android:name="xposeddescription" android:value="魅族 21 竖屏悬浮通知与通知中心玻璃卡片"/>
+<meta-data android:name="xposeddescription" android:value="魅族 21 竖屏悬浮通知、通知中心与锁屏玻璃卡片"/>
 <meta-data android:name="xposedminversion" android:value="82"/>
 <meta-data android:name="xposedscope" android:resource="@array/scope"/>
 </application></manifest>
