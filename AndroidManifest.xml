@@ -1,8 +1,22 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="xyz.her3.flymeliquid" android:versionCode="9" android:versionName="0.9">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="xyz.her3.flymeliquid" android:versionCode="10" android:versionName="0.10">
 <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34"/>
-<application android:label="Flyme 通知玻璃" android:allowBackup="false">
+<uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
+<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+<application android:label="Flyme Liquid" android:icon="@drawable/ic_glass" android:theme="@style/GlassSettings" android:allowBackup="false">
+<activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+    <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+    </intent-filter>
+</activity>
+<receiver android:name=".MainActivity$Installed" android:exported="false">
+    <intent-filter>
+        <action android:name="android.intent.action.PACKAGE_ADDED"/>
+        <data android:scheme="package"/>
+    </intent-filter>
+</receiver>
 <meta-data android:name="xposedmodule" android:value="true"/>
-<meta-data android:name="xposeddescription" android:value="魅族 21 竖屏悬浮通知、通知中心与锁屏玻璃卡片"/>
+<meta-data android:name="xposeddescription" android:value="魅族 21 竖屏悬浮通知、通知中心与锁屏玻璃卡片，应用强制深色总开关"/>
 <meta-data android:name="xposedminversion" android:value="82"/>
 <meta-data android:name="xposedscope" android:resource="@array/scope"/>
 </application></manifest>

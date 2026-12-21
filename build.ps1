@@ -21,7 +21,7 @@ if ((Get-FileHash rom/api.jar -Algorithm SHA256).Hash -ne "F48C635F1C7469FDEC0E0
 }
 function Invoke-BuildStep { $tool,$params=$args; & $tool @params; if($LASTEXITCODE){throw "$tool failed"} }
 New-Item -Force -Type Directory build/classes | Out-Null
-Invoke-BuildStep javac --release 8 -cp "$android;rom/api.jar" -d build/classes src/Glass.java
+Invoke-BuildStep javac -encoding UTF-8 --release 8 -cp "$android;rom/api.jar" -d build/classes src/Glass.java src/MainActivity.java
 Invoke-BuildStep jar cf build/code.jar -C build/classes xyz/her3/flymeliquid
 Invoke-BuildStep "$bt/d8.bat" --min-api 34 --lib $android --lib rom/api.jar --output build build/code.jar
 Invoke-BuildStep "$bt/aapt2.exe" compile --dir res -o build/res.zip
