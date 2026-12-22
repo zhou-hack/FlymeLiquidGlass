@@ -86,7 +86,11 @@ public class Glass implements IXposedHookLoadPackage {
             protected void afterHookedMethod(MethodHookParam param){
                 View row=(View)param.thisObject;
                 Card card=(Card)getAdditionalInstanceField(row,KEY);
-                if(card!=null && !(boolean)param.args[0]){card.release();}
+                if((boolean)param.args[0] && row.getAnimation() instanceof ExitScale)row.clearAnimation();
+                if(!(boolean)param.args[0]){
+                    if(card!=null){card.stopTracking();card.release();}
+                    if(row.getAnimation() instanceof EntryScale)row.clearAnimation();
+                }
                 row.invalidate();
             }
         });
@@ -114,7 +118,141 @@ public class Glass implements IXposedHookLoadPackage {
                 ((View)param.thisObject).invalidate();
             }
         });
-        Log.i(TAG,"v9 ready");
+        installEntrance(p.classLoader,type);
+        installExit(p.classLoader,type);
+        Log.i(TAG,"v12 ready");
+    }
+
+    // Fit to the first drop in the 60 Hz reference. Velocity is in travel lengths/s.
+    static final float SPEED=.8f, DROP_STIFFNESS=97.59f*SPEED*SPEED,
+        DROP_DAMPING=.6625f, DROP_SPEED=6.608f*SPEED;
+
+    // Keep the lower edge anchored to Flyme's native Y spring. The two dimensions
+    // reach full size at different times, just like the preview's CSS transform.
+    static abstract class GlassMotion extends android.view.animation.Animation {
+        float softness=1;
+
+    }
+    static final class EntryScale extends GlassMotion {
+        final float anchor;
+        float center;
+        EntryScale(float height){
+            anchor=height;
+            setDuration(Math.round(1000/SPEED));
+            setInterpolator(new android.view.animation.LinearInterpolator());
+        }
+        @Override public void initialize(int w,int h,int pw,int ph){
+            super.initialize(w,h,pw,ph);
+            center=w*.5f;
+        }
+        static float spring(float t,double k,double z,double v,double x){
+            if(t>=1)return 1f;
+            double a=z*Math.sqrt(k),b=Math.sqrt(k-a*a);
+            return (float)(1+Math.exp(-a*t)*(x*Math.cos(b*t)+(v+a*x)/b*Math.sin(b*t)));
+        }
+        static float unit(float x){return Math.min(1f,Math.max(0f,x));}
+        @Override protected void applyTransformation(float t,android.view.animation.Transformation tr){
+            float sx=spring(t,65.45,.72125,3.6513,-.7458);
+            float sy=spring(t,160.95,.645,5.46255,-.50762);
+            tr.getMatrix().setScale(sx,sy,center,anchor);
+            tr.setAlpha(unit((t-.05f)/.092f));
+            float u=unit((t-.06f)/.125f);
+            softness=1-u*u*(3-2*u);
+        }
+    }
+    // Leave gesture handling and removal callbacks to Flyme. Offset its spring
+    // from the actual release point so the same curve also works for overlap.
+    static final class ExitScale extends GlassMotion {
+        final View row;
+        final Object spring;
+        final float start, height, initial;
+        ExitScale(View view,Object anim,float h){
+            row=view;
+            spring=anim;
+            start=row.getTranslationY();
+            height=h;
+            Card card=(Card)getAdditionalInstanceField(row,KEY);
+            initial=card.drag;
+            softness=EntryScale.unit(initial*1.6f);
+            setDuration(650);
+            setInterpolator(new android.view.animation.LinearInterpolator());
+        }
+        @Override protected void applyTransformation(float time,android.view.animation.Transformation tr){
+            if(!getBooleanField(spring,"mRunning")){
+                cancel();
+                row.invalidate();
+                return;
+            }
+            // Stay transparent after 150 ms until the native spring finishes.
+            float t=EntryScale.unit(time*650/150), u=t*t*(2-t);
+            float progress=initial+(1-initial)*u;
+            tr.getMatrix().setScale(1-.30f*progress,1-.24f*progress,row.getWidth()*.5f,height*.5f);
+            tr.getMatrix().postTranslate(0,start-row.getTranslationY()-Math.max(0,start+height)*.90f*u);
+            tr.setAlpha((1-.8f*initial)*(1-EntryScale.unit((t-.23f)/.77f)));
+            softness=EntryScale.unit((initial+t)*1.6f);
+            if(t<1)row.postInvalidateOnAnimation();
+        }
+    }
+    static void installExit(ClassLoader loader,Class<?> rowType){
+        try{
+            Class<?> helper=findClass("com.flyme.notification.anim.NotificationAnimHelper",loader);
+            XC_MethodHook hook=new XC_MethodHook(){
+                protected void afterHookedMethod(MethodHookParam param){
+                    if(param.hasThrowable() || !android.animation.ValueAnimator.areAnimatorsEnabled())return;
+                    try{
+                        if(!rowType.isInstance(param.args[0]))return;
+                        ViewGroup row=(ViewGroup)param.args[0];
+                        if(getAdditionalInstanceField(row,KEY)==null || compact(row)==null)return;
+                        if(row.getAnimation()!=null && !(row.getAnimation() instanceof GlassMotion))return;
+                        java.util.List<?> running=(java.util.List<?>)getStaticObjectField(helper,"runningAnims");
+                        if(running==null || running.isEmpty())return;
+                        Object anim=running.get(running.size()-1);
+                        if(getObjectField(anim,"mTarget")!=row || !getBooleanField(anim,"mRunning"))return;
+                        int h=(int)callMethod(row,"getActualHeight");
+                        if(h<=0)return;
+                        row.startAnimation(new ExitScale(row,anim,h));
+                        Log.i(TAG,"Exit 0.12 "+param.method.getName());
+                    }catch(Throwable e){Log.w(TAG,"Using original Flyme exit",e);}
+                }
+            };
+            XposedBridge.hookAllMethods(helper,"startHeadsUpNotificationRemoveAnim",hook);
+            XposedBridge.hookAllMethods(helper,"startHeadsUpNotificationRemoveAnimForOverlap",hook);
+        }catch(Throwable e){Log.w(TAG,"Exit unavailable",e);}
+    }
+    static void installEntrance(ClassLoader loader,Class<?> rowType){
+        try{
+            Class<?> helper=findClass("com.flyme.notification.anim.NotificationAnimHelper",loader);
+            findAndHookMethod(helper,"startHeadsUpNotificationShowAnim",rowType,new XC_MethodHook(){
+                boolean warned;
+                protected void afterHookedMethod(MethodHookParam param){
+                    if(param.hasThrowable() || !android.animation.ValueAnimator.areAnimatorsEnabled())return;
+                    View row=(View)param.args[0];
+                    if(row.getResources().getConfiguration().orientation!=Configuration.ORIENTATION_PORTRAIT)return;
+                    try{
+                        // Flyme appends the started spring synchronously before the first frame.
+                        // Keep its original target, callbacks, gesture cancellation and cleanup.
+                        java.util.List<?> running=(java.util.List<?>)getStaticObjectField(helper,"runningAnims");
+                        if(running==null || running.isEmpty())return;
+                        Object anim=running.get(running.size()-1);
+                        if(getObjectField(anim,"mTarget")!=row ||
+                           getObjectField(anim,"mProperty")!=getStaticObjectField(helper,"TRANSLATION_Y"))return;
+                        Object spring=callMethod(anim,"getSpring");
+                        float end=(float)callMethod(spring,"getFinalPosition");
+                        float start=getFloatField(anim,"mValue");
+                        float travel=end-start;
+                        if(start>=0 || end<0 || !Float.isFinite(travel) || travel<=0)return;
+                        callMethod(spring,"setStiffness",DROP_STIFFNESS);
+                        callMethod(spring,"setDampingRatio",DROP_DAMPING);
+                        callMethod(anim,"setStartVelocity",DROP_SPEED*travel);
+                        if(row.getAnimation()==null || row.getAnimation() instanceof GlassMotion)
+                            row.startAnimation(new EntryScale(-start));
+                        Log.i(TAG,"Entry spring 0.12, travel="+travel);
+                    }catch(Throwable error){
+                        if(!warned){warned=true;Log.w(TAG,"Entrance spring unavailable",error);}
+                    }
+                }
+            });
+        }catch(Throwable error){Log.w(TAG,"Using original Flyme entrance",error);}
     }
 
     // Row translations already affect the canvas. In child-only mode the original
@@ -227,7 +365,44 @@ public class Glass implements IXposedHookLoadPackage {
         return true;
     }
 
-    static class Card implements View.OnAttachStateChangeListener {
+    static class Card implements View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener {
+        View tracked;
+        float restY,drag;
+        RenderNode foreground;
+        void track(View row){
+            if(tracked==row || !row.isAttachedToWindow())return;
+            tracked=row;
+            restY=Float.NaN;
+            row.getViewTreeObserver().addOnPreDrawListener(this);
+        }
+        void stopTracking(){
+            if(tracked!=null){
+                ViewTreeObserver tree=tracked.getViewTreeObserver();
+                if(tree.isAlive())tree.removeOnPreDrawListener(this);
+                tracked=null;
+            }
+            drag=0;
+            foreground=null;
+        }
+        // Observe only a visible banner. Reverse short drags without consuming touch.
+        public boolean onPreDraw(){
+            View row=tracked;
+            if(row==null || row.getAnimation() instanceof ExitScale)return true;
+            if(row.getAnimation() instanceof EntryScale){
+                restY=Float.NaN;
+                drag=0;
+                return true;
+            }
+            float y=row.getTranslationY();
+            if(Float.isNaN(restY))restY=y;
+            float amount=EntryScale.unit((restY-y-6*row.getResources().getDisplayMetrics().density)
+                /Math.max(1,restY+height));
+            if(amount!=drag){
+                drag=amount;
+                row.invalidate();
+            }
+            return true;
+        }
         Notification notification;
         String title="",body="",detail="",time="";
         Drawable icon,badge,blur;
@@ -242,7 +417,7 @@ public class Glass implements IXposedHookLoadPackage {
         CharSequence heading;
         float timeWidth;
         public void onViewAttachedToWindow(View v){}
-        public void onViewDetachedFromWindow(View v){release();notification=null;icon=badge=null;}
+        public void onViewDetachedFromWindow(View v){stopTracking();release();notification=null;icon=badge=null;}
         void release(){
             if(blur!=null){blur.setAlpha(0);blur.setVisible(false,false);blur=null;}
             attempted=false;
@@ -303,26 +478,55 @@ public class Glass implements IXposedHookLoadPackage {
             if(w!=width || area!=height)layout(row,w,area,d);
             float radius=Math.min(20*d,h*.41f);
             boolean floating=lockIcon==null && flag(row,"isPinned") && flag(row,"isHeadsUp");
-            if(!floating)release();
-            if(floating && !attempted && c.isHardwareAccelerated()){
-                attempted=true;
-                try{
-                    blur=(Drawable)callMethod(callMethod(row,"getViewRootImpl"),"createBackgroundBlurDrawable");
-                    callMethod(blur,"setBlurRadius",Math.round(19*d));
-                    callMethod(blur,"setColor",0);
-                    Log.i(TAG,"native blur attached");
-                }catch(Throwable e){Log.w(TAG,"blur unavailable",e);release();attempted=true;}
+            boolean exiting=lockIcon==null && row.getAnimation() instanceof ExitScale;
+            if(floating && !exiting)track(row);
+            boolean dragging=floating && !exiting && drag>0;
+            if(dragging)c.scale(1-.30f*drag,1-.24f*drag,w*.5f,h*.5f);
+            if(exiting || dragging)release();
+            else{
+                if(!floating){stopTracking();release();}
+                if(floating && !attempted && c.isHardwareAccelerated()){
+                    attempted=true;
+                    try{
+                        blur=(Drawable)callMethod(callMethod(row,"getViewRootImpl"),"createBackgroundBlurDrawable");
+                        callMethod(blur,"setBlurRadius",Math.round(19*d));
+                        callMethod(blur,"setColor",0);
+                        Log.i(TAG,"native blur attached");
+                    }catch(Throwable e){Log.w(TAG,"blur unavailable",e);release();attempted=true;}
+                }
+                if(blur!=null){
+                    blur.setBounds(0,0,w,h);callMethod(blur,"setClipCornerRadius",radius);blur.draw(c);
+                }
+                rect.set(0,0,w,h);
+                p.setStyle(Paint.Style.FILL);p.setShader(null);
+                p.setColor(blur==null?0x65000000:0x50000000);c.drawRoundRect(rect,radius,radius,p);
+                p.setColor(Color.WHITE);p.setShader(tint);c.drawRoundRect(rect,radius,radius,p);
+                p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(.85f*d);p.setShader(edge);
+                rect.inset(.5f*d,.5f*d);c.drawRoundRect(rect,radius,radius,p);
             }
-            if(blur!=null){
-                blur.setBounds(0,0,w,h);callMethod(blur,"setClipCornerRadius",radius);blur.draw(c);
+            // Only the foreground gets a short-lived blur. Never replace a system
+            // RenderEffect or leave a cached layer on the row after cancellation.
+            float softness=dragging?EntryScale.unit(drag*1.6f):
+                (floating || exiting) && row.getAnimation() instanceof GlassMotion?
+                ((GlassMotion)row.getAnimation()).softness:0;
+            float radiusPx=softness*w*(exiting || dragging?.019f:.011f);
+            if(c.isHardwareAccelerated() && radiusPx>.3f){
+                if(foreground==null)foreground=new RenderNode("GlassMotion");
+                RenderNode layer=foreground;
+                layer.setAlpha(dragging?1-.8f*drag:1);
+                layer.setPosition(0,0,w,area);
+                RecordingCanvas rc=layer.beginRecording(w,area);
+                try{paintContent(row,rc,area,d,null);}finally{layer.endRecording();}
+                layer.setRenderEffect(RenderEffect.createBlurEffect(radiusPx,radiusPx,Shader.TileMode.DECAL));
+                c.drawRenderNode(layer);
+                if(!exiting && !dragging)row.postInvalidateOnAnimation();
+                return;
             }
-            rect.set(0,0,w,h);
-            p.setStyle(Paint.Style.FILL);p.setShader(null);
-            p.setColor(blur==null?0x65000000:0x50000000);c.drawRoundRect(rect,radius,radius,p);
-            p.setColor(Color.WHITE);p.setShader(tint);c.drawRoundRect(rect,radius,radius,p);
-            p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(.85f*d);p.setShader(edge);
-            rect.inset(.5f*d,.5f*d);c.drawRoundRect(rect,radius,radius,p);
-            h=area;
+            foreground=null;
+            paintContent(row,c,area,d,lockIcon);
+        }
+        void paintContent(View row,Canvas c,int h,float d,View lockIcon){
+            int w=row.getWidth();
             float size=Math.min(37*d,h-10*d),x=13*d,y=(h-size)/2;
             if(lockIcon!=null){
                 int save=c.save();
