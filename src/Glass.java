@@ -130,7 +130,7 @@ public class Glass implements IXposedHookLoadPackage {
         });
         installEntrance(p.classLoader,type);
         installExit(p.classLoader,type);
-        Log.i(TAG,"v13 ready");
+        Log.i(TAG,"v1.0 ready");
     }
 
     // Fit to the first drop in the 60 Hz reference. Velocity is in travel lengths/s.
@@ -232,7 +232,7 @@ public class Glass implements IXposedHookLoadPackage {
                         ExitScale exit=new ExitScale(row,anim,h);
                         row.startAnimation(exit);
                         row.postDelayed(exit,exit.getDuration());
-                        Log.i(TAG,"Exit 0.13 "+param.method.getName());
+                        Log.i(TAG,"Exit 1.0 "+param.method.getName());
                     }catch(Throwable e){Log.w(TAG,"Using original Flyme exit",e);}
                 }
             };
@@ -267,7 +267,7 @@ public class Glass implements IXposedHookLoadPackage {
                         callMethod(anim,"setStartVelocity",DROP_SPEED*travel);
                         if(row.getAnimation()==null || row.getAnimation() instanceof GlassMotion)
                             row.startAnimation(new EntryScale(-start));
-                        Log.i(TAG,"Entry spring 0.13, travel="+travel);
+                        Log.i(TAG,"Entry spring 1.0, travel="+travel);
                     }catch(Throwable error){
                         if(!warned){warned=true;Log.w(TAG,"Entrance spring unavailable",error);}
                     }
