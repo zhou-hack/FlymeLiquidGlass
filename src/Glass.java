@@ -10,127 +10,144 @@ import android.text.*;
 import android.util.Log;
 import android.view.*;
 import android.widget.*;
-import de.robv.android.xposed.*;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
-import static de.robv.android.xposed.XposedHelpers.*;
+import io.github.libxposed.api.XposedModule;
+import java.lang.reflect.Method;
+import static xyz.her3.flymeliquid.FlymeAccess.*;
 
-public class Glass implements IXposedHookLoadPackage {
-    static final String TAG="FlymeGlass", KEY="xyz.her3.flymeliquid.card";
+public class Glass extends XposedModule {
+    static final String TAG="FlymeGlass", SYSTEM_UI="com.android.systemui";
+    // Module-specific keyed tags stay with each row, including when Flyme recycles it.
+    static final int KEY=0x7e49ac01, LOCK_KEY=0x7e49ac02;
     static boolean flag(Object v,String name){return (boolean)callMethod(v,name);}
-    boolean warned,sizingNow;
+    boolean warned,sizingNow,mainProcess,installed;
 
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p){
-        if(!"com.android.systemui".equals(p.packageName)||!p.packageName.equals(p.processName)) return;
-        findAndHookMethod("com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",
-            p.classLoader,"dispatchDraw",Canvas.class,new XC_MethodHook(){
-            protected void beforeHookedMethod(MethodHookParam param){
-                ViewGroup row=(ViewGroup)param.thisObject;
-                Canvas c=(Canvas)param.args[0];
-                int save=c.save();
-                Card card=(Card)getAdditionalInstanceField(row,KEY);
-                boolean drawn=false;
-                try{
-                    if(locked(row)){
-                        if(lockedCard(row,c))param.setResult(null);
-                        return;
-                    }
-                    StatusBarNotification sbn=compact(row);
-                    if(sbn==null)return;
-                    Notification n=sbn.getNotification();
-                    float d=row.getResources().getDisplayMetrics().density;
-                    int h=(int)callMethod(row,"getActualHeight");
-                    if(!expanded(row))h=Math.min(h,target(row));
-                    if(h<46*d || row.getWidth()<180*d)return;
-                    if(card==null){
-                        card=new Card();
-                        setAdditionalInstanceField(row,KEY,card);
-                        row.addOnAttachStateChangeListener(card);
-                    }
-                    if(card.notification!=n)card.bind(row,sbn);
-                    if(card.title.isEmpty() || card.icon==null)return;
-                    View actions=null;
-                    int area=h,ax=0;
-                    if(expanded(row) && h>target(row)){
-                        View layout=(View)callMethod(row,"getPrivateLayout");
-                        View child=(View)callMethod(layout,"getViewForVisibleType",getIntField(layout,"mVisibleType"));
-                        int id=row.getResources().getIdentifier("actions","id","android");
-                        if(child!=null && id!=0)actions=child.findViewById(id);
-                        if(actions!=null && actions.isShown() && actions.getHeight()>0){
-                            int[] pos=new int[2],base=new int[2];
-                            actions.getLocationInWindow(pos);row.getLocationInWindow(base);
-                            int y=pos[1]-base[1];
-                            if(y>=48*d && y<h){area=y;ax=pos[0]-base[0];}
-                            else actions=null;
-                        }else actions=null;
-                    }
-                    int layer=c.save();
-                    followSwipe(row,c);
-                    card.paint(row,c,h,d,area,null);
-                    c.restoreToCount(layer);
-                    if(actions!=null){
-                        c.clipRect(0,area,row.getWidth(),h);
-                        c.translate(ax,area);
-                        actions.draw(c);
-                    }
-                    drawn=true;
-                    param.setResult(null);
-                }catch(Throwable e){
-                    if(!warned){warned=true;Log.e(TAG,"Native fallback",e);}
-                }finally{
-                    c.restoreToCount(save);
-                    if(card!=null && !drawn)card.release();
-                }
-            }
-        });
-        findAndHookMethod("com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",p.classLoader,"setPinned",boolean.class,new XC_MethodHook(){
-            protected void afterHookedMethod(MethodHookParam param){
-                View row=(View)param.thisObject;
-                Card card=(Card)getAdditionalInstanceField(row,KEY);
-                if((boolean)param.args[0] && row.getAnimation() instanceof ExitScale)row.clearAnimation();
-                if(!(boolean)param.args[0]){
+    @Override public void onModuleLoaded(ModuleLoadedParam param){
+        mainProcess=SYSTEM_UI.equals(param.getProcessName());
+    }
+
+    @Override public void onPackageReady(PackageReadyParam param){
+        if(!mainProcess || installed || !SYSTEM_UI.equals(param.getPackageName()))return;
+        ClassLoader loader=param.getClassLoader();
+        try{
+            Class<?> type=loader.loadClass("com.android.systemui.statusbar.notification.row.ExpandableNotificationRow");
+            hook(type.getDeclaredMethod("dispatchDraw",Canvas.class)).intercept(chain->{
+                ViewGroup row=(ViewGroup)chain.getThisObject();
+                if(drawCard(row,(Canvas)chain.getArg(0)))return null;
+                TiltLight.forget(row);
+                return chain.proceed();
+            });
+            installed=true;
+            after(type.getDeclaredMethod("setPinned",boolean.class),chain->{
+                View row=(View)chain.getThisObject();
+                Card card=(Card)row.getTag(KEY);
+                if((boolean)chain.getArg(0)){
+                    if(row.getAnimation() instanceof ExitScale)row.clearAnimation();
+                }else{
                     if(card!=null){card.stopTracking();card.release();}
                     if(row.getAnimation() instanceof EntryScale)row.clearAnimation();
                 }
                 row.invalidate();
-            }
-        });
-        Class<?> type=findClass("com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",p.classLoader);
-        // Flyme reuses the banner row in the shade. Redraw its display list
-        // even if it was offscreen when the disappear animation completed.
-        XposedBridge.hookAllMethods(type,"setHeadsUpAnimatingAway",new XC_MethodHook(){
-            protected void afterHookedMethod(MethodHookParam param){
-                if(param.args.length!=1 || !Boolean.FALSE.equals(param.args[0]))return;
-                View row=(View)param.thisObject;
+            });
+            // Invalidate the reused banner even if it went offscreen during removal.
+            after(type.getDeclaredMethod("setHeadsUpAnimatingAway",boolean.class),chain->{
+                if((boolean)chain.getArg(0))return;
+                View row=(View)chain.getThisObject();
                 if(row.getAnimation() instanceof ExitScale)row.clearAnimation();
-                if(getAdditionalInstanceField(row,KEY)!=null)row.invalidate();
-            }
-        });
-        XC_MethodHook sizing=new XC_MethodHook(){
-            protected void afterHookedMethod(MethodHookParam param){
-                if(param.hasThrowable())return;
-                ViewGroup row=(ViewGroup)param.thisObject;
-                if(sizingNow || (int)param.getResult()<=0)return;
-                sizingNow=true;
-                try{
-                    if(locked(row)){
-                        if(lockContent(row)!=null)param.setResult(Math.min((int)param.getResult(),target(row)));
-                        return;
+                if(row.getTag(KEY)!=null)row.invalidate();
+            });
+            for(Method m:type.getDeclaredMethods()){
+                switch(m.getName()){
+                    case "getIntrinsicHeight","getPinnedHeadsUpHeight","getCollapsedHeight" -> {
+                        if(m.getReturnType()==int.class)hook(m).intercept(this::size);
                     }
-                    if(compact(row)!=null && (!expanded(row) || param.method.getName().equals("getCollapsedHeight")))
-                        param.setResult(target(row));}
-                finally{sizingNow=false;}
+                }
             }
-        };
-        for(String method:new String[]{"getIntrinsicHeight","getPinnedHeadsUpHeight","getCollapsedHeight"})
-            XposedBridge.hookAllMethods(type,method,sizing);
-        findAndHookMethod(type,"resetTranslation",new XC_MethodHook(){
-            protected void afterHookedMethod(MethodHookParam param){
-                ((View)param.thisObject).invalidate();
-            }
+            after(type.getDeclaredMethod("resetTranslation"),chain->((View)chain.getThisObject()).invalidate());
+            installEntrance(loader,type);
+            installExit(loader,type);
+            Log.i(TAG,"v1.2 ready, API 102");
+        }catch(Throwable e){Log.e(TAG,"SystemUI hook setup failed",e);}
+    }
+
+    interface After {void run(Chain chain);}
+    private void after(Method method,After action){
+        hook(method).intercept(chain->{
+            Object result=chain.proceed();
+            try{action.run(chain);}catch(Throwable e){Log.w(TAG,method.getName(),e);}
+            return result;
         });
-        installEntrance(p.classLoader,type);
-        installExit(p.classLoader,type);
-        Log.i(TAG,"v1.0 ready");
+    }
+
+    private Object size(Chain chain) throws Throwable {
+        int original=(int)chain.proceed();
+        if(sizingNow || original<=0)return original;
+        ViewGroup row=(ViewGroup)chain.getThisObject();
+        sizingNow=true;
+        try{
+            if(locked(row))return lockContent(row)==null?original:Math.min(original,target(row));
+            if(compact(row)!=null && (!expanded(row) || chain.getExecutable().getName().equals("getCollapsedHeight")))
+                return target(row);
+        }catch(Throwable e){
+            if(!warned){warned=true;Log.w(TAG,"Native height fallback",e);}
+        }finally{sizingNow=false;}
+        return original;
+    }
+
+    private boolean drawCard(ViewGroup row,Canvas c){
+        int save=c.save();
+        Card card=(Card)row.getTag(KEY);
+        boolean drawn=false;
+        try{
+            if(locked(row)){
+                return lockedCard(row,c);
+            }
+            StatusBarNotification sbn=compact(row);
+            if(sbn==null)return false;
+            Notification n=sbn.getNotification();
+            float d=row.getResources().getDisplayMetrics().density;
+            int h=(int)callMethod(row,"getActualHeight");
+            if(!expanded(row))h=Math.min(h,target(row));
+            if(h<46*d || row.getWidth()<180*d)return false;
+            if(card==null){
+                card=new Card();
+                row.setTag(KEY,card);
+                row.addOnAttachStateChangeListener(card);
+            }
+            if(card.notification!=n)card.bind(row,sbn);
+            if(card.title.isEmpty() || card.icon==null)return false;
+            View actions=null;
+            int area=h,ax=0;
+            if(expanded(row) && h>target(row)){
+                View layout=(View)callMethod(row,"getPrivateLayout");
+                View child=(View)callMethod(layout,"getViewForVisibleType",getIntField(layout,"mVisibleType"));
+                int id=row.getResources().getIdentifier("actions","id","android");
+                if(child!=null && id!=0)actions=child.findViewById(id);
+                if(actions!=null && actions.isShown() && actions.getHeight()>0){
+                    int[] pos=new int[2],base=new int[2];
+                    actions.getLocationInWindow(pos);row.getLocationInWindow(base);
+                    int y=pos[1]-base[1];
+                    if(y>=48*d && y<h){area=y;ax=pos[0]-base[0];}
+                    else actions=null;
+                }else actions=null;
+            }
+            int layer=c.save();
+            followSwipe(row,c);
+            card.paint(row,c,h,d,area,null);
+            c.restoreToCount(layer);
+            if(actions!=null){
+                c.clipRect(0,area,row.getWidth(),h);
+                c.translate(ax,area);
+                actions.draw(c);
+            }
+            drawn=true;
+            return true;
+        }catch(Throwable e){
+            if(!warned){warned=true;Log.e(TAG,"Native fallback",e);}
+            return false;
+        }finally{
+            c.restoreToCount(save);
+            if(card!=null && !drawn)card.release();
+        }
     }
 
     // Fit to the first drop in the 60 Hz reference. Velocity is in travel lengths/s.
@@ -190,7 +207,7 @@ public class Glass implements IXposedHookLoadPackage {
             spring=anim;
             start=row.getTranslationY();
             height=h;
-            Card card=(Card)getAdditionalInstanceField(row,KEY);
+            Card card=(Card)row.getTag(KEY);
             initial=card.drag;
             softness=EntryScale.unit(initial*1.6f);
             setDuration(650);
@@ -212,65 +229,63 @@ public class Glass implements IXposedHookLoadPackage {
             if(t<1)row.postInvalidateOnAnimation();
         }
     }
-    static void installExit(ClassLoader loader,Class<?> rowType){
+    void installExit(ClassLoader loader,Class<?> rowType){
         try{
-            Class<?> helper=findClass("com.flyme.notification.anim.NotificationAnimHelper",loader);
-            XC_MethodHook hook=new XC_MethodHook(){
-                protected void afterHookedMethod(MethodHookParam param){
-                    if(param.hasThrowable() || !android.animation.ValueAnimator.areAnimatorsEnabled())return;
-                    try{
-                        if(!rowType.isInstance(param.args[0]))return;
-                        ViewGroup row=(ViewGroup)param.args[0];
-                        if(getAdditionalInstanceField(row,KEY)==null || compact(row)==null)return;
-                        if(row.getAnimation()!=null && !(row.getAnimation() instanceof GlassMotion))return;
-                        java.util.List<?> running=(java.util.List<?>)getStaticObjectField(helper,"runningAnims");
-                        if(running==null || running.isEmpty())return;
-                        Object anim=running.get(running.size()-1);
-                        if(getObjectField(anim,"mTarget")!=row || !getBooleanField(anim,"mRunning"))return;
-                        int h=(int)callMethod(row,"getActualHeight");
-                        if(h<=0)return;
-                        ExitScale exit=new ExitScale(row,anim,h);
-                        row.startAnimation(exit);
-                        row.postDelayed(exit,exit.getDuration());
-                        Log.i(TAG,"Exit 1.0 "+param.method.getName());
-                    }catch(Throwable e){Log.w(TAG,"Using original Flyme exit",e);}
-                }
+            Class<?> helper=loader.loadClass("com.flyme.notification.anim.NotificationAnimHelper");
+            After exitHook=chain->{
+                if(!android.animation.ValueAnimator.areAnimatorsEnabled())return;
+                try{
+                    if(!rowType.isInstance(chain.getArg(0)))return;
+                    ViewGroup row=(ViewGroup)chain.getArg(0);
+                    if(row.getTag(KEY)==null || compact(row)==null)return;
+                    if(row.getAnimation()!=null && !(row.getAnimation() instanceof GlassMotion))return;
+                    java.util.List<?> running=(java.util.List<?>)getStaticObjectField(helper,"runningAnims");
+                    if(running==null || running.isEmpty())return;
+                    Object anim=running.get(running.size()-1);
+                    if(getObjectField(anim,"mTarget")!=row || !getBooleanField(anim,"mRunning"))return;
+                    int h=(int)callMethod(row,"getActualHeight");
+                    if(h<=0)return;
+                    ExitScale exit=new ExitScale(row,anim,h);
+                    row.startAnimation(exit);
+                    row.postDelayed(exit,exit.getDuration());
+                    Log.i(TAG,"Exit 1.2 "+chain.getExecutable().getName());
+                }catch(Throwable e){Log.w(TAG,"Using original Flyme exit",e);}
             };
-            XposedBridge.hookAllMethods(helper,"startHeadsUpNotificationRemoveAnim",hook);
-            XposedBridge.hookAllMethods(helper,"startHeadsUpNotificationRemoveAnimForOverlap",hook);
+            for(Method method:helper.getDeclaredMethods()){
+                String name=method.getName();
+                if(name.equals("startHeadsUpNotificationRemoveAnim") || name.equals("startHeadsUpNotificationRemoveAnimForOverlap"))
+                    after(method,exitHook);
+            }
         }catch(Throwable e){Log.w(TAG,"Exit unavailable",e);}
     }
-    static void installEntrance(ClassLoader loader,Class<?> rowType){
+    void installEntrance(ClassLoader loader,Class<?> rowType){
         try{
-            Class<?> helper=findClass("com.flyme.notification.anim.NotificationAnimHelper",loader);
-            findAndHookMethod(helper,"startHeadsUpNotificationShowAnim",rowType,new XC_MethodHook(){
-                boolean warned;
-                protected void afterHookedMethod(MethodHookParam param){
-                    if(param.hasThrowable() || !android.animation.ValueAnimator.areAnimatorsEnabled())return;
-                    View row=(View)param.args[0];
-                    if(row.getResources().getConfiguration().orientation!=Configuration.ORIENTATION_PORTRAIT)return;
-                    try{
-                        // Flyme appends the started spring synchronously before the first frame.
-                        // Keep its original target, callbacks, gesture cancellation and cleanup.
-                        java.util.List<?> running=(java.util.List<?>)getStaticObjectField(helper,"runningAnims");
-                        if(running==null || running.isEmpty())return;
-                        Object anim=running.get(running.size()-1);
-                        if(getObjectField(anim,"mTarget")!=row ||
-                           getObjectField(anim,"mProperty")!=getStaticObjectField(helper,"TRANSLATION_Y"))return;
-                        Object spring=callMethod(anim,"getSpring");
-                        float end=(float)callMethod(spring,"getFinalPosition");
-                        float start=getFloatField(anim,"mValue");
-                        float travel=end-start;
-                        if(start>=0 || end<0 || !Float.isFinite(travel) || travel<=0)return;
-                        callMethod(spring,"setStiffness",DROP_STIFFNESS);
-                        callMethod(spring,"setDampingRatio",DROP_DAMPING);
-                        callMethod(anim,"setStartVelocity",DROP_SPEED*travel);
-                        if(row.getAnimation()==null || row.getAnimation() instanceof GlassMotion)
-                            row.startAnimation(new EntryScale(-start));
-                        Log.i(TAG,"Entry spring 1.0, travel="+travel);
-                    }catch(Throwable error){
-                        if(!warned){warned=true;Log.w(TAG,"Entrance spring unavailable",error);}
-                    }
+            Class<?> helper=loader.loadClass("com.flyme.notification.anim.NotificationAnimHelper");
+            after(helper.getDeclaredMethod("startHeadsUpNotificationShowAnim",rowType),chain->{
+                if(!android.animation.ValueAnimator.areAnimatorsEnabled())return;
+                View row=(View)chain.getArg(0);
+                if(row.getResources().getConfiguration().orientation!=Configuration.ORIENTATION_PORTRAIT)return;
+                try{
+                    // Flyme appends the started spring synchronously before the first frame.
+                    // Keep its original target, callbacks, gesture cancellation and cleanup.
+                    java.util.List<?> running=(java.util.List<?>)getStaticObjectField(helper,"runningAnims");
+                    if(running==null || running.isEmpty())return;
+                    Object anim=running.get(running.size()-1);
+                    if(getObjectField(anim,"mTarget")!=row ||
+                       getObjectField(anim,"mProperty")!=getStaticObjectField(helper,"TRANSLATION_Y"))return;
+                    Object spring=callMethod(anim,"getSpring");
+                    float end=(float)callMethod(spring,"getFinalPosition");
+                    float start=getFloatField(anim,"mValue");
+                    float travel=end-start;
+                    if(start>=0 || end<0 || !Float.isFinite(travel) || travel<=0)return;
+                    callMethod(spring,"setStiffness",DROP_STIFFNESS);
+                    callMethod(spring,"setDampingRatio",DROP_DAMPING);
+                    callMethod(anim,"setStartVelocity",DROP_SPEED*travel);
+                    if(row.getAnimation()==null || row.getAnimation() instanceof GlassMotion)
+                        row.startAnimation(new EntryScale(-start));
+                    Log.i(TAG,"Entry spring 1.2, travel="+travel);
+                }catch(Throwable error){
+                    if(!warned){warned=true;Log.w(TAG,"Entrance spring unavailable",error);}
                 }
             });
         }catch(Throwable error){Log.w(TAG,"Using original Flyme entrance",error);}
@@ -343,8 +358,8 @@ public class Glass implements IXposedHookLoadPackage {
         String title=displayed(child.findViewById(android.R.id.title),row);
         if(title.isEmpty() || icon.getWidth()==0 || icon.getHeight()==0)return false;
         String body=displayed(child.findViewById(row.getResources().getIdentifier("text","id","android")),row);
-        Card card=(Card)getAdditionalInstanceField(row,KEY+".lock");
-        if(card==null){card=new Card();setAdditionalInstanceField(row,KEY+".lock",card);}
+        Card card=(Card)row.getTag(LOCK_KEY);
+        if(card==null){card=new Card();row.setTag(LOCK_KEY,card);}
         if(!title.equals(card.title) || !body.equals(card.body)){
             card.title=title;card.body=body;card.width=0;
         }
@@ -434,6 +449,7 @@ public class Glass implements IXposedHookLoadPackage {
         final Path clip=new Path();
         int width,height;
         Shader tint,edge;
+        final TiltLight.Rim rim=new TiltLight.Rim();
         StaticLayout lines;
         CharSequence heading;
         float timeWidth;
@@ -507,7 +523,7 @@ public class Glass implements IXposedHookLoadPackage {
             if(floating && !exiting)track(row);
             boolean dragging=floating && !exiting && drag>0;
             if(dragging)c.scale(1-.30f*drag,1-.24f*drag,w*.5f,h*.5f);
-            if(exiting || dragging)release();
+            if(exiting || dragging){TiltLight.forget(row);release();}
             else{
                 if(!floating){stopTracking();release();}
                 if(floating && !attempted && c.isHardwareAccelerated()){
@@ -526,7 +542,7 @@ public class Glass implements IXposedHookLoadPackage {
                 p.setStyle(Paint.Style.FILL);p.setShader(null);
                 p.setColor(blur==null?0x65000000:0x50000000);c.drawRoundRect(rect,radius,radius,p);
                 p.setColor(Color.WHITE);p.setShader(tint);c.drawRoundRect(rect,radius,radius,p);
-                p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(.85f*d);p.setShader(edge);
+                p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(.85f*d);p.setShader(c.isHardwareAccelerated()?rim.get(row,w,h,radius,edge):edge);
                 rect.inset(.5f*d,.5f*d);c.drawRoundRect(rect,radius,radius,p);
             }
             // Only the foreground gets a short-lived blur. Never replace a system
