@@ -108,7 +108,7 @@ public final class MainActivity extends Activity {
         TextView brand=text("Flyme Liquid",17,WHITE,true);
         brand.setPadding(dp(10),0,0,0);
         header.addView(brand,new LinearLayout.LayoutParams(0,-2,1));
-        TextView version=text("  0.12  ",13,MINT,false);version.setBackground(round(0xff213732,12));
+        TextView version=text("  0.13  ",13,MINT,false);version.setBackground(round(0xff213732,12));
         header.addView(version);add(root,header,0);
         add(root,text("应用深色模式",30,WHITE,true),dp(0)+36);
         add(root,text("管理 Flyme 对应用界面的自动改色",15,MUTED,false),5);

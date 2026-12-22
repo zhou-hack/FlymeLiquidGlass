@@ -95,6 +95,16 @@ public class Glass implements IXposedHookLoadPackage {
             }
         });
         Class<?> type=findClass("com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",p.classLoader);
+        // Flyme reuses the banner row in the shade. Redraw its display list
+        // even if it was offscreen when the disappear animation completed.
+        XposedBridge.hookAllMethods(type,"setHeadsUpAnimatingAway",new XC_MethodHook(){
+            protected void afterHookedMethod(MethodHookParam param){
+                if(param.args.length!=1 || !Boolean.FALSE.equals(param.args[0]))return;
+                View row=(View)param.thisObject;
+                if(row.getAnimation() instanceof ExitScale)row.clearAnimation();
+                if(getAdditionalInstanceField(row,KEY)!=null)row.invalidate();
+            }
+        });
         XC_MethodHook sizing=new XC_MethodHook(){
             protected void afterHookedMethod(MethodHookParam param){
                 if(param.hasThrowable())return;
@@ -120,7 +130,7 @@ public class Glass implements IXposedHookLoadPackage {
         });
         installEntrance(p.classLoader,type);
         installExit(p.classLoader,type);
-        Log.i(TAG,"v12 ready");
+        Log.i(TAG,"v13 ready");
     }
 
     // Fit to the first drop in the 60 Hz reference. Velocity is in travel lengths/s.
@@ -162,7 +172,16 @@ public class Glass implements IXposedHookLoadPackage {
     }
     // Leave gesture handling and removal callbacks to Flyme. Offset its spring
     // from the actual release point so the same curve also works for overlap.
-    static final class ExitScale extends GlassMotion {
+    static final class ExitScale extends GlassMotion implements Runnable {
+        // A view animation may stop receiving frames while its row is hidden.
+        // Never let a late cleanup cancel the next banner on the same row.
+        @Override public void run(){
+            if(row.getAnimation()==this)row.clearAnimation();
+            row.invalidate();
+        }
+        boolean active(){
+            return !hasEnded() && getBooleanField(spring,"mRunning");
+        }
         final View row;
         final Object spring;
         final float start, height, initial;
@@ -178,7 +197,7 @@ public class Glass implements IXposedHookLoadPackage {
             setInterpolator(new android.view.animation.LinearInterpolator());
         }
         @Override protected void applyTransformation(float time,android.view.animation.Transformation tr){
-            if(!getBooleanField(spring,"mRunning")){
+            if(!active()){
                 cancel();
                 row.invalidate();
                 return;
@@ -210,8 +229,10 @@ public class Glass implements IXposedHookLoadPackage {
                         if(getObjectField(anim,"mTarget")!=row || !getBooleanField(anim,"mRunning"))return;
                         int h=(int)callMethod(row,"getActualHeight");
                         if(h<=0)return;
-                        row.startAnimation(new ExitScale(row,anim,h));
-                        Log.i(TAG,"Exit 0.12 "+param.method.getName());
+                        ExitScale exit=new ExitScale(row,anim,h);
+                        row.startAnimation(exit);
+                        row.postDelayed(exit,exit.getDuration());
+                        Log.i(TAG,"Exit 0.13 "+param.method.getName());
                     }catch(Throwable e){Log.w(TAG,"Using original Flyme exit",e);}
                 }
             };
@@ -246,7 +267,7 @@ public class Glass implements IXposedHookLoadPackage {
                         callMethod(anim,"setStartVelocity",DROP_SPEED*travel);
                         if(row.getAnimation()==null || row.getAnimation() instanceof GlassMotion)
                             row.startAnimation(new EntryScale(-start));
-                        Log.i(TAG,"Entry spring 0.12, travel="+travel);
+                        Log.i(TAG,"Entry spring 0.13, travel="+travel);
                     }catch(Throwable error){
                         if(!warned){warned=true;Log.w(TAG,"Entrance spring unavailable",error);}
                     }
@@ -417,7 +438,10 @@ public class Glass implements IXposedHookLoadPackage {
         CharSequence heading;
         float timeWidth;
         public void onViewAttachedToWindow(View v){}
-        public void onViewDetachedFromWindow(View v){stopTracking();release();notification=null;icon=badge=null;}
+        public void onViewDetachedFromWindow(View v){
+            if(v.getAnimation() instanceof GlassMotion)v.clearAnimation();
+            stopTracking();release();notification=null;icon=badge=null;
+        }
         void release(){
             if(blur!=null){blur.setAlpha(0);blur.setVisible(false,false);blur=null;}
             attempted=false;
@@ -478,7 +502,8 @@ public class Glass implements IXposedHookLoadPackage {
             if(w!=width || area!=height)layout(row,w,area,d);
             float radius=Math.min(20*d,h*.41f);
             boolean floating=lockIcon==null && flag(row,"isPinned") && flag(row,"isHeadsUp");
-            boolean exiting=lockIcon==null && row.getAnimation() instanceof ExitScale;
+            boolean exiting=lockIcon==null && row.getAnimation() instanceof ExitScale
+                && ((ExitScale)row.getAnimation()).active() && flag(row,"isHeadsUpState");
             if(floating && !exiting)track(row);
             boolean dragging=floating && !exiting && drag>0;
             if(dragging)c.scale(1-.30f*drag,1-.24f*drag,w*.5f,h*.5f);
@@ -507,7 +532,7 @@ public class Glass implements IXposedHookLoadPackage {
             // Only the foreground gets a short-lived blur. Never replace a system
             // RenderEffect or leave a cached layer on the row after cancellation.
             float softness=dragging?EntryScale.unit(drag*1.6f):
-                (floating || exiting) && row.getAnimation() instanceof GlassMotion?
+                (exiting || (floating && row.getAnimation() instanceof EntryScale))?
                 ((GlassMotion)row.getAnimation()).softness:0;
             float radiusPx=softness*w*(exiting || dragging?.019f:.011f);
             if(c.isHardwareAccelerated() && radiusPx>.3f){
