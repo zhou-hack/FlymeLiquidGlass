@@ -38,7 +38,7 @@ try {
     try { Invoke-BuildStep jar xf $archive classes.jar } finally { Pop-Location }
     $api = "$out/classes.jar"
     $symbols = if ($Release) { "-g:none" } else { "-g" }
-    Invoke-BuildStep javac $symbols -encoding UTF-8 --release 17 -cp "$android;$api" -d $out src/Glass.java src/TiltLight.java src/FlymeAccess.java src/MainActivity.java
+    Invoke-BuildStep javac $symbols -encoding UTF-8 --release 17 -cp "$android;$api" -d $out src/Glass.java src/Volume.java src/TiltLight.java src/FlymeAccess.java src/MainActivity.java
     Invoke-BuildStep jar cf build/code.jar -C $out xyz/her3/flymeliquid
     $mode = if ($Release) { "--release" } else { "--debug" }
     Invoke-BuildStep "$bt/d8.bat" $mode --min-api 34 --lib $android --lib $api --output build build/code.jar

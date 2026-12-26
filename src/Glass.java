@@ -37,6 +37,10 @@ public class Glass extends XposedModule {
                 return chain.proceed();
             });
             installed=true;
+            try{
+                Class<?> progress=loader.loadClass("com.android.systemui.volume.widget.ProgressBar");
+                after(progress.getDeclaredMethod("onAttachedToWindow"),chain->Volume.attach((View)chain.getThisObject()));
+            }catch(Throwable e){Log.w(TAG,"Volume hook unavailable",e);}
             after(type.getDeclaredMethod("setPinned",boolean.class),chain->{
                 View row=(View)chain.getThisObject();
                 Card card=(Card)row.getTag(KEY);
@@ -294,9 +298,16 @@ public class Glass extends XposedModule {
     // Row translations already affect the canvas. In child-only mode the original
     // views move underneath our custom drawing, so consume their offset exactly once.
     static void followSwipe(ViewGroup row,Canvas canvas){
-        if(getBooleanField(row,"mDismissUsingRowTranslationX"))return;
+        // Flyme can park a dismissed card exactly one row width away. Keep
+        // the swipe viewport fixed even when the parent allows overflow.
+        if(getBooleanField(row,"mDismissUsingRowTranslationX")){
+            float x=row.getTranslationX();
+            if(x!=0 && Float.isFinite(x))canvas.clipRect(-x,0,row.getWidth()-x,row.getHeight());
+            return;
+        }
         float dx=(float)callMethod(row,"getTranslation");
         if(dx==0 || !Float.isFinite(dx))return;
+        canvas.clipRect(0,0,row.getWidth(),row.getHeight());
         // Draw the native menu behind the sliding surface, where Flyme laid it out.
         Object plugin=getObjectField(row,"mMenuRow");
         if(plugin!=null){
@@ -495,7 +506,7 @@ public class Glass extends XposedModule {
         void layout(View row,int w,int h,float d){
             float font=row.getResources().getDisplayMetrics().scaledDensity;
             tint=new LinearGradient(0,0,w*.42f,h, new int[]{0x42ffffff,0x20ffffff,0x2affffff},null,Shader.TileMode.CLAMP);
-            edge=new LinearGradient(0,0,w,h,new int[]{0x9cffffff,0x32ffffff,0x18ffffff,0x70ffffff},null,Shader.TileMode.CLAMP);
+            edge=new LinearGradient(0,0,w,h,new int[]{0x38ffffff,0x14ffffff,0x09ffffff,0x2affffff},null,Shader.TileMode.CLAMP);
             text.setTypeface(Typeface.DEFAULT);text.setTextSize(12*font);
             timeWidth=text.measureText(time);
             int available=(int)(w-78*d);
@@ -542,7 +553,7 @@ public class Glass extends XposedModule {
                 p.setStyle(Paint.Style.FILL);p.setShader(null);
                 p.setColor(blur==null?0x65000000:0x50000000);c.drawRoundRect(rect,radius,radius,p);
                 p.setColor(Color.WHITE);p.setShader(tint);c.drawRoundRect(rect,radius,radius,p);
-                p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(.85f*d);p.setShader(c.isHardwareAccelerated()?rim.get(row,w,h,radius,edge):edge);
+                p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(.6f*d);p.setShader(c.isHardwareAccelerated()?rim.get(row,w,h,radius,edge):edge);
                 rect.inset(.5f*d,.5f*d);c.drawRoundRect(rect,radius,radius,p);
             }
             // Only the foreground gets a short-lived blur. Never replace a system

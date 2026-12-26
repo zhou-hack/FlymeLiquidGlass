@@ -46,7 +46,7 @@ final class TiltLight implements SensorEventListener, DisplayManager.DisplayList
             n.x += 0.23*q.x/center.x;
             float alignment = dot(normalize(n), lightDir.xy);
             float highlight = pow(min(abs(alignment),1.0),2.1);
-            float opacity = 0.015 + highlight*(0.48+sign(alignment)*lightDir.z);
+            float opacity = 0.01 + highlight*(0.19+sign(alignment)*lightDir.z*0.38);
             return half4(opacity,opacity,opacity,opacity);
         }
         """;
