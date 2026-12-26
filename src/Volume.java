@@ -21,7 +21,7 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
     final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
     final RectF box=new RectF();
     final Path clip=new Path();
-    final long start=SystemClock.uptimeMillis();
+    long start=-1;
     final java.util.ArrayList<Runnable> restore=new java.util.ArrayList<>();
     View frost;
     final TiltLight.Rim trackLight=new TiltLight.Rim(),panelLight=new TiltLight.Rim();
@@ -29,7 +29,127 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
     float level=-1, slim=-1;
     int tint;
     long last;
-    final Runnable wake;
+    // Flyme dispatches onVolumeChanged on the main thread, even at the limits.
+    private static Volume compact;
+    private long pressedAt,repeatStart;
+    private boolean dragging,manual;
+    private long foldAt;
+    private final Runnable frame=()->{
+        if(compact==this)contentFrame();
+    };
+    private void contentFrame(){
+        if(!bar.isAttachedToWindow())return;
+        layout.invalidate();
+        if(SystemClock.uptimeMillis()-start<1100)layout.postOnAnimation(frame);
+    }
+
+    static void onTouch(View view,MotionEvent event){
+        Volume v=compact;
+        if(v==null || v.bar!=view)return;
+        switch(event.getActionMasked()){
+            case MotionEvent.ACTION_MOVE -> {
+                if(getBooleanField(view,"mIsDragging"))v.manual=v.dragging=true;
+            }
+            case MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL -> v.dragging=false;
+        }
+        view.postInvalidateOnAnimation();
+    }
+    private float previousTarget=-1,baseY;
+    private int direction;
+    private final Spring fold=new Spring(0),
+        press=new Spring(0),stretch=new Spring(0),push=new Spring(0);
+
+    static void onVolumeChanged(int flags){
+        Volume v=compact;
+        if(v==null || (flags & 0x1001)!=0x1001)return; // FROM_KEY and SHOW_UI
+        long now=SystemClock.uptimeMillis();
+        if(now-v.pressedAt>175)v.repeatStart=now;
+        v.pressedAt=now;
+        v.layout.postInvalidateOnAnimation();
+    }
+
+    // Integrate in small steps so a dropped frame cannot launch the bar offscreen.
+    static final class Spring {
+        float value,speed;
+        Spring(float initial){value=initial;}
+        boolean step(float goal,float frequency,float damping,float ms){
+            while(ms>0){
+                float dt=Math.min(5,ms)*.001f;
+                speed+=((goal-value)*frequency-2*damping*speed)*frequency*dt;
+                value+=speed*dt;
+                ms-=5;
+            }
+            if(Math.abs(goal-value)>.0006f || Math.abs(speed)>.008f)return true;
+            value=goal;speed=0;
+            return false;
+        }
+    }
+
+    // Reference at 60 Hz, resampled every 50 ms. X is distance from
+    // the physical edge to the centre (negative while still offscreen).
+    private static final float[] CENTER={-32,11,45,66.5f,80,89,94,97,98.5f,99.5f,100,100};
+    private static final float[] HEIGHT={192,264,308,344,372,394,410,422,430,436,440,442};
+    private static final float[] FOLD={0,.16f,.425f,.665f,.82f,.91f,.96f,.99f,1};
+    private static float sample(float[] points,long age){
+        float t=age/50f;
+        int i=(int)t;
+        if(i>=points.length-1)return points[points.length-1];
+        return points[i]+(points[i+1]-points[i])*(t-i);
+    }
+
+    private void placeTrack(long age,float u,float edge){
+        float w=host.getWidth(),h=host.getHeight();
+        if(w<=0 || h<=0)return;
+        float unit=h*.96f/442f;
+        float zoom=sample(HEIGHT,age)/442f;
+        float sx=zoom*(140*unit/w)*(1-.36f*edge*u);
+        float sy=zoom*.96f*(1-.09f*u+.05f*push.value+.105f*edge);
+        float distance=unit*(sample(CENTER,age)*(1-u)+29*u+15*press.value);
+        float cx=host.getLeft()+w*(.5f+.415f*u);
+        float cy=host.getTop()+h*.5f;
+        float px=content.getPivotX(),py=content.getPivotY();
+        // Cancel only the entrance transform on Flyme's top_panel. Keep its
+        // animator and listeners running for expand/dismiss and touch dispatch.
+        if(age<550 && host.getParent() instanceof View top && top.getParent()==content){
+            float tx=top.getScaleX(),ty=top.getScaleY();
+            if(tx>.1f && ty>.1f){
+                cx=top.getX()+top.getPivotX()+(cx-top.getPivotX())*tx;
+                cy=top.getY()+top.getPivotY()+(cy-top.getPivotY())*ty;
+                sx/=tx;
+                sy/=ty;
+            }
+        }
+        content.setScaleX(sx);
+        content.setScaleY(sy);
+        content.setTranslationX(content.getWidth()-distance-px-(cx-px)*sx);
+        content.setTranslationY(baseY+content.getHeight()*.5f-py-(cy-py)*sy-h*.092f*stretch.value);
+    }
+
+    float animateTrack(long now,float dt,float target){
+        if(start<0){
+            start=now;
+            foldAt=start+570;
+            layout.postOnAnimation(frame);
+            restore.add(()->layout.removeCallbacks(frame));
+        }
+        long age=now-start;
+        if(previousTarget>=0 && target!=previousTarget)direction=target>previousTarget?1:-1;
+        previousTarget=target;
+        boolean down=pressedAt>start+70 && now-pressedAt<145 && !dragging;
+        if(pressedAt>start+70)foldAt=Math.min(foldAt,Math.max(start+440,pressedAt));
+        boolean active=false;
+        if(manual)active=fold.step(dragging?0:1,19,.86f,dt);
+        else fold.value=sample(FOLD,Math.max(0,now-foldAt));
+        active|=press.step(down?1:0,24,.69f,dt);
+        float sign=target>=.999f?1:target<=.001f?-1:0;
+        float hold=down?Math.min(1,(now-repeatStart)/520f):0;
+        active|=stretch.step(down?sign*(.42f+.58f*hold):0,16,.76f,dt);
+        active|=push.step(down?direction:0,21,.72f,dt);
+        float u=Math.min(1.025f,Math.max(0,fold.value));
+        placeTrack(age,u,Math.abs(stretch.value));
+        if(active || down || age<590)layout.postInvalidateOnAnimation();
+        return u;
+    }
 
     static View find(View v,String name){
         int id=v.getResources().getIdentifier(name,"id",Glass.SYSTEM_UI);
@@ -44,7 +164,7 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
         try{volume.install();}catch(Throwable e){volume.reset();throw e;}
     }
     Volume(View b,View l,View h,ImageView i){
-        bar=b;layout=l;wake=l::invalidate;host=h;icon=i;arrow=find(l,"extend_icon");
+        bar=b;layout=l;host=h;icon=i;arrow=find(l,"extend_icon");
         content=h.getRootView().findViewById(android.R.id.content);
         expanded=find(h,"visible_panel")!=null;
         density=b.getResources().getDisplayMetrics().density;
@@ -69,7 +189,20 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
             restore.add(()->host.setTag(PANEL,null));
             float y=content.getTranslationY();
             restore.add(()->content.setTranslationY(y));
-            content.setTranslationY(y+24*density);
+            baseY=y+24*density;
+            content.setTranslationY(baseY);
+            if(!expanded){
+                compact=this;
+                // Keep the speaker glyph round when widening the native pill.
+                float iconScale=icon.getScaleX();
+                restore.add(()->icon.setScaleX(iconScale));
+                icon.setScaleX(iconScale*.84f);
+                float sx=content.getScaleX(),sy=content.getScaleY(),x=content.getTranslationX();
+                restore.add(()->{
+                    if(compact==this)compact=null;
+                    content.setScaleX(sx);content.setScaleY(sy);content.setTranslationX(x);
+                });
+            }
             hideLayer(find(host,"panel_bg"));
             frost=find(host,"panel_blur_bg");
             if(frost!=null && !expanded){
@@ -98,12 +231,10 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
         Drawable old=layout.getBackground();
         restore.add(()->layout.setBackground(old));
         layout.setBackground(this);
-        if(!expanded)layout.postDelayed(wake,790);
         bar.addOnAttachStateChangeListener(this);
         bar.getViewTreeObserver().addOnPreDrawListener(this);
     }
     void reset(){
-        layout.removeCallbacks(wake);
         bar.removeOnAttachStateChangeListener(this);
         ViewTreeObserver tree=bar.getViewTreeObserver();
         if(tree.isAlive())tree.removeOnPreDrawListener(this);
@@ -119,13 +250,11 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
             long now=SystemClock.uptimeMillis();
             float target=Math.max(0,Math.min(1,(int)callMethod(bar,"getProgress")/
                 (float)Math.max(1,(int)callMethod(bar,"getMax"))));
-            float dt=Math.min(80,now-last);
+            float dt=last==0?0:Math.min(64,now-last);
             last=now;
             float next=level<0 || Math.abs(level-target)<.001f?target:
                 level+(target-level)*(1-(float)Math.exp(-dt/42));
-            boolean dragging=bar.isPressed() || getBooleanField(bar,"mIsDragging");
-            float u=expanded || dragging?0:Math.min(1,Math.max(0,(now-start-780)/230f));
-            u=u*u*(3-2*u);
+            float u=!expanded && host.getTag(PANEL)==this?animateTrack(now,dt,target):0;
             // Retain Flyme's own blur surface. Match its bounds to the narrowing track.
             if(frost!=null && !expanded && frost.getRight()>0){
                 int left=Math.round(frost.getRight()*.83f*u);
@@ -136,10 +265,12 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
                         callMethod(bg,"setClipCornerRadius",frost.getWidth()*.5f);
                 }
             }
+            // Flyme rewrites the icon alpha on each key repeat, even at mute.
+            float opacity=Math.max(0,1-2*u);
+            if(icon.getAlpha()!=opacity)icon.setAlpha(opacity);
+            if(arrow!=null && arrow.getAlpha()!=opacity)arrow.setAlpha(opacity);
             if(level!=next || slim!=u){
                 level=next;slim=u;
-                icon.setAlpha(Math.max(0,1-2*u));
-                if(arrow!=null)arrow.setAlpha(icon.getAlpha());
                 // A fill line crossing the glyph needs contrast on both halves.
                 float center=expanded?.135f:.20f;
                 int color=level<center-.075f?0xfffafafa:
@@ -147,7 +278,7 @@ final class Volume extends Drawable implements ViewTreeObserver.OnPreDrawListene
                 if(tint!=color){icon.setColorFilter(color);tint=color;}
                 invalidateSelf();
             }
-            if(next!=target || (u>0 && u<1))layout.postInvalidateOnAnimation();
+            if(next!=target)layout.postInvalidateOnAnimation();
         }catch(Throwable e){reset();Log.w(Glass.TAG,"Volume fallback",e);}
         return true;
     }

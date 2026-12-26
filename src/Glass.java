@@ -40,6 +40,12 @@ public class Glass extends XposedModule {
             try{
                 Class<?> progress=loader.loadClass("com.android.systemui.volume.widget.ProgressBar");
                 after(progress.getDeclaredMethod("onAttachedToWindow"),chain->Volume.attach((View)chain.getThisObject()));
+                Class<?> panel=loader.loadClass("com.android.systemui.volume.VolumePanel");
+                after(panel.getDeclaredMethod("onVolumeChanged",int.class,int.class),
+                    chain->Volume.onVolumeChanged((int)chain.getArg(1)));
+                Class<?> seek=loader.loadClass("com.android.systemui.volume.widget.AbsSeekBar");
+                after(seek.getDeclaredMethod("onTouchEvent",MotionEvent.class),
+                    chain->Volume.onTouch((View)chain.getThisObject(),(MotionEvent)chain.getArg(0)));
             }catch(Throwable e){Log.w(TAG,"Volume hook unavailable",e);}
             after(type.getDeclaredMethod("setPinned",boolean.class),chain->{
                 View row=(View)chain.getThisObject();
